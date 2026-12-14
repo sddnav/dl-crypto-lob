@@ -1,0 +1,13 @@
+symbol,horizon_s,split,top_confidence,trades,bps_per_trade,t_stat,share_long,bps_without_best_3,days_positive
+ETHUSDT,300,val,20%,642,-0.05,-0.06,0.96,-0.40,4/6
+ETHUSDT,300,val,5%,196,-1.45,-0.63,1.00,-2.82,2/6
+ETHUSDT,300,test,20%,368,1.77,1.39,0.97,0.38,4/5
+ETHUSDT,300,test,5%,118,5.71,1.92,1.00,2.16,3/4
+BTCUSDT,300,val,20%,567,0.08,0.11,0.77,-0.28,4/6
+BTCUSDT,300,val,5%,267,-0.37,-0.29,1.00,-1.09,4/6
+BTCUSDT,300,test,20%,366,0.38,0.43,0.73,-0.40,2/5
+BTCUSDT,300,test,5%,167,1.79,1.19,1.00,0.55,3/4
+SOLUSDT,60,val,20%,1617,-0.02,-0.06,0.69,-0.19,5/6
+SOLUSDT,60,val,5%,504,0.34,0.39,1.00,-0.08,3/6
+SOLUSDT,60,test,20%,1507,0.31,0.98,0.53,0.14,4/5
+SOLUSDT,60,test,5%,449,0.80,0.99,0.87,0.16,3/5
