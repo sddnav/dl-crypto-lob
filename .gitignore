@@ -1,0 +1,19 @@
+# data (not redistributed; see README)
+raw/
+processed/
+data_packed/
+kaggle_upload/
+*.data
+*.data.zip
+
+# model weights and local outputs
+*.pt
+results.csv
+history_*.csv
+loss_*.png
+check_overlap.csv
+
+# system / tooling
+.DS_Store
+__pycache__/
+.ipynb_checkpoints/
