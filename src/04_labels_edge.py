@@ -1,37 +1,28 @@
 """
-04_labels_edge.py
+Assign chronological splits and labels, and quantify the attainable edge.
 
-Run after 03_features.py.
+Splits
+    train    2026-10-01 .. 2026-10-24
+    val      2026-10-25 .. 2026-10-30
+    test     2026-10-31 .. 2026-11-04
+    holdout  2026-11-05 .. 2026-11-18
 
-1. Chronological splits
-       train     2026-10-01 .. 2026-10-24
-       val       2026-10-25 .. 2026-10-30
-       test      2026-10-31 .. 2026-11-04
-       holdout   2026-11-05 .. 2026-11-18   (not used for model selection)
-   Other days get split = "unused".
+Labels (thresholds fitted on the training period only)
+    label_{H}s          tertiles of ret_avg_{H}s                   -1 / 0 / +1
+    smoothed_label_10s  tertiles of smoothed_ret_10s (comparison)  -1 / 0 / +1
+    regime_vol          1 if rv_60s exceeds its training median
 
-2. Labels (all thresholds fitted on the training period only)
-       label_{H}s          tertiles of ret_avg_{H}s                       -1 / 0 / +1
-       label_cost_{H}s     sign of ret_avg_{H}s if |ret_avg| > cost       -1 / 0 / +1
-       smoothed_label_10s  tertiles of smoothed_ret_10s (comparison only)
-       regime_vol          1 if rv_60s > training median
-       label               copy of label_{main horizon}s
+Edge report (training period)
+    oracle_gross_bps        mean return when trading a perfectly known label at the mid (upper bound)
+    oracle_net_bps          oracle_gross_bps less the round-trip cost
+    naive_rule_agreement_*  share of non-flat labels whose sign equals the sign of the past 10 s return
+                            (0.5: label not predictable from the past)
 
-3. Edge report (training period)
-   * oracle_gross_bps: mean return of trading in the direction of a perfectly known
-     label (entry and exit at the mid) -- an upper bound for any model;
-   * oracle_net_bps: the same after the round-trip cost;
-   * naive_rule_agreement: share of non-flat labels whose sign equals the sign of the
-     past 10 s return. 0.5 means the label is not known from the past; values far
-     above 0.5 mean the label partly describes the past.
+Outputs
+    reports/label_thresholds.csv, reports/edge_report.csv, reports/edge_by_horizon.png
 
-Outputs: reports/label_thresholds.csv, reports/edge_report.csv, reports/edge_by_horizon.png
-
-Usage:
-    python src/04_labels_edge.py                 # taker cost, 11 bps round trip
-    python src/04_labels_edge.py --cost-bps 4    # maker cost, 4 bps round trip
-
-Costs: Bybit non-VIP USDT perpetual fees are 0.055 % taker and 0.020 % maker per side.
+Usage
+    python src/04_labels_edge.py [--cost-bps 11]
 """
 
 from __future__ import annotations
@@ -70,16 +61,8 @@ def tertile_label(x: pd.Series, q_low: float, q_high: float) -> pd.Series:
     return lab
 
 
-def cost_label(x: pd.Series, cost: float) -> pd.Series:
-    lab = pd.Series(np.nan, index=x.index, dtype="float32")
-    lab[x.abs() <= cost] = 0
-    lab[x > cost] = 1
-    lab[x < -cost] = -1
-    return lab
-
-
 def direction_agreement(predictor: pd.Series, label: pd.Series) -> float:
-    """Share of rows (label != 0, predictor != 0) where sign(predictor) == label."""
+    """Share of non-zero rows where sign(predictor) equals the label."""
     mask = label.notna() & (label != 0) & predictor.notna() & (predictor != 0)
     if mask.sum() == 0:
         return np.nan
@@ -87,7 +70,7 @@ def direction_agreement(predictor: pd.Series, label: pd.Series) -> float:
 
 
 def oracle_bps(label: pd.Series, realised_ret: pd.Series) -> tuple[float, float]:
-    """Mean return (bps) of trading in the label's direction; also the share of seconds traded."""
+    """Mean return (bps) of trading in the label's direction, and the share of seconds traded."""
     mask = label.notna() & (label != 0) & realised_ret.notna()
     if mask.sum() == 0:
         return np.nan, 0.0
@@ -99,8 +82,7 @@ def main() -> int:
     parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     parser.add_argument("--features", type=Path, default=Path("processed/features"))
     parser.add_argument("--reports", type=Path, default=Path("reports"))
-    parser.add_argument("--cost-bps", type=float, default=11.0)
-    parser.add_argument("--main-horizon", type=int, default=10, choices=HORIZONS)
+    parser.add_argument("--cost-bps", type=float, default=11.0, help="round-trip cost (bps)")
     args = parser.parse_args()
 
     files: dict[str, list[tuple[str, Path]]] = {}
@@ -126,7 +108,7 @@ def main() -> int:
             continue
         train = pd.concat([pd.read_parquet(p, columns=need) for p in train_files], ignore_index=True)
 
-        # ---- thresholds from TRAIN only ----
+        # thresholds: training period only
         thr = {"symbol": symbol, "train_days": len(train_files),
                "rv_median": float(train["rv_60s"].median())}
         for h in HORIZONS:
@@ -136,13 +118,11 @@ def main() -> int:
         thr["smoothed_q_high_10s"] = float(train["smoothed_ret_10s"].quantile(2 / 3))
         threshold_rows.append(thr)
 
-        # ---- edge report on TRAIN ----
+        # edge report: training period
         smooth_lab = tertile_label(train["smoothed_ret_10s"], thr["smoothed_q_low_10s"], thr["smoothed_q_high_10s"])
         for h in HORIZONS:
             new_lab = tertile_label(train[f"ret_avg_{h}s"], thr[f"q_low_{h}s"], thr[f"q_high_{h}s"])
-            c_lab = cost_label(train[f"ret_avg_{h}s"], cost)
-            g_new, share_new = oracle_bps(new_lab, train[f"ret_mid_{h}s"])
-            g_cost, share_cost = oracle_bps(c_lab, train[f"ret_mid_{h}s"])
+            g_new, _ = oracle_bps(new_lab, train[f"ret_mid_{h}s"])
             row = {
                 "symbol": symbol,
                 "horizon_s": h,
@@ -151,9 +131,6 @@ def main() -> int:
                 "share_moves_above_cost": float((train[f"ret_mid_{h}s"].abs() > cost).mean()),
                 "oracle_gross_bps": g_new,
                 "oracle_net_bps": g_new - args.cost_bps,
-                "oracle_costlabel_gross_bps": g_cost,
-                "oracle_costlabel_net_bps": g_cost - args.cost_bps,
-                "costlabel_share_traded": share_cost,
                 "naive_rule_agreement_forward": direction_agreement(train["past_ret_10s"], new_lab),
             }
             if h == 10:
@@ -164,17 +141,15 @@ def main() -> int:
             report_rows.append(row)
         print(f"{symbol}: thresholds fitted on {len(train_files)} training days")
 
-        # ---- write labels into every feature file of this symbol ----
+        # write splits and labels
         for day, path in day_files:
             df = pd.read_parquet(path)
             df["split"] = split_of(day)
             for h in HORIZONS:
                 df[f"label_{h}s"] = tertile_label(df[f"ret_avg_{h}s"], thr[f"q_low_{h}s"], thr[f"q_high_{h}s"])
-                df[f"label_cost_{h}s"] = cost_label(df[f"ret_avg_{h}s"], cost)
             df["smoothed_label_10s"] = tertile_label(df["smoothed_ret_10s"], thr["smoothed_q_low_10s"], thr["smoothed_q_high_10s"])
             df["regime_vol"] = np.where(df["rv_60s"].isna(), np.nan,
                                         (df["rv_60s"] > thr["rv_median"]).astype("float32"))
-            df["label"] = df[f"label_{args.main_horizon}s"]
             df.to_parquet(path, index=False, compression="zstd")
         print(f"{symbol}: labels written to {len(day_files)} files")
 
@@ -183,9 +158,9 @@ def main() -> int:
     thr_df.to_csv(args.reports / "label_thresholds.csv", index=False)
     rep.to_csv(args.reports / "edge_report.csv", index=False)
 
-    # ---- readable summary ----
+    # summary
     pd.set_option("display.width", 160)
-    print("\nEDGE REPORT (training period, cost = %.1f bps round trip)" % args.cost_bps)
+    print("\nEdge report (training period, round-trip cost %.1f bps)" % args.cost_bps)
     print(rep[["symbol", "horizon_s", "median_spread_bps", "tertile_threshold_bps",
                "share_moves_above_cost", "oracle_gross_bps", "oracle_net_bps"]].round(3).to_string(index=False))
     cmp = rep[rep["horizon_s"] == 10][["symbol", "naive_rule_agreement_smoothed", "naive_rule_agreement_forward",
@@ -193,7 +168,7 @@ def main() -> int:
     print("\nTrailing-smoothed vs forward-mean label, 10 s horizon:")
     print(cmp.round(3).to_string(index=False))
 
-    # ---- chart ----
+    # chart
     try:
         import matplotlib
         matplotlib.use("Agg")
@@ -208,7 +183,7 @@ def main() -> int:
         axes[0].set_xticklabels([f"{h}s" for h in HORIZONS])
         axes[0].set_xlabel("Horizon")
         axes[0].set_ylabel("Gross return per trade (bps)")
-        axes[0].set_title("Perfect-label trader vs. trading cost")
+        axes[0].set_title("Perfect-forecast return vs. trading cost")
         axes[0].legend(fontsize=8)
 
         x = np.arange(len(cmp))
@@ -217,14 +192,14 @@ def main() -> int:
         axes[1].axhline(0.5, color="black", linestyle="--", linewidth=1)
         axes[1].set_xticks(x)
         axes[1].set_xticklabels(cmp["symbol"], rotation=0, fontsize=8)
-        axes[1].set_ylabel("Agreement with 'sign of last 10 s'")
-        axes[1].set_title("How much of the label is already known at t?")
+        axes[1].set_ylabel("Agreement with sign of past 10 s return")
+        axes[1].set_title("Label agreement with the past 10 s")
         axes[1].legend(fontsize=8)
         fig.tight_layout()
         fig.savefig(args.reports / "edge_by_horizon.png", dpi=150)
         print(f"\nChart saved to {args.reports / 'edge_by_horizon.png'}")
-    except Exception as exc:  # the numbers are in the CSV either way
-        print(f"Chart skipped ({exc})")
+    except ImportError:
+        print("matplotlib not available; chart not written")
 
     print(f"Tables saved to {args.reports}/")
     return 0

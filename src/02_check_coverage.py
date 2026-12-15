@@ -1,11 +1,8 @@
 """
-02_check_coverage.py
+Report converted and missing symbol-days in processed/lob_1s.
 
-Lists which symbol-days are already converted in processed/lob_1s and which are still missing.
-
-Usage:
-    python src/02_check_coverage.py
-    python src/02_check_coverage.py --start 2026-10-01 --end 2026-11-18
+Usage
+    python src/02_check_coverage.py [--start 2026-10-01] [--end 2026-11-18]
 """
 
 import argparse

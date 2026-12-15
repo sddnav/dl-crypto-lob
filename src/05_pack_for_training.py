@@ -1,22 +1,19 @@
 """
-05_pack_for_training.py
+Pack labelled features into one file per symbol for GPU training.
 
-Packs the labelled feature files into one compact file per symbol for GPU training.
-Windows are not materialised: the training notebook cuts the 100-second windows on the
-GPU on the fly, so storage stays linear in the number of seconds.
+Input windows are not materialised; the training notebooks slice 100-second windows on the GPU.
 
-Per symbol it keeps
-  * the 40 order-book inputs in DeepLOB order per level
-        ask_price_i, ask_qty_i, bid_price_i, bid_qty_i   (i = 1..10),
-    standardised with training-period mean/std, clipped to +-10, stored as float16;
-  * labels label_10s .. label_300s (-1/0/+1), realised returns ret_mid_10s .. ret_mid_300s,
-    past_ret_10s (naive baseline), was_filled, split and timestamp.
+Contents per symbol
+    40 order book inputs in DeepLOB order (per level: ask price, ask size, bid price, bid size),
+    standardised with training-period statistics, clipped to +/-10, stored as float16;
+    label_{H}s, ret_mid_{H}s, past_ret_10s, spread_bps, rv_60s, regime_vol, was_filled,
+    split and timestamp_utc.
 
-Output: data_packed/{SYMBOL}.parquet and data_packed/norm_stats.json
+Output
+    data_packed/{SYMBOL}.parquet, data_packed/norm_stats.json
 
-Usage:
-    python src/05_pack_for_training.py
-    python src/05_pack_for_training.py --symbols SOLUSDT DOGEUSDT
+Usage
+    python src/05_pack_for_training.py [--features processed/features] [--out data_packed] [--symbols ...]
 """
 from __future__ import annotations
 
@@ -34,15 +31,15 @@ HORIZONS = [10, 30, 60, 300]
 CLIP = 10.0
 FILE_RE = re.compile(r"^([A-Z0-9]+)_(\d{8})_features\.parquet$")
 
-# DeepLOB input order: for each level ask price, ask size, bid price, bid size
+# DeepLOB input order
 FEATURES = []
 for i in range(1, N_LEVELS + 1):
     FEATURES += [f"ask_price{i}_norm", f"ask_qty{i}_norm", f"bid_price{i}_norm", f"bid_qty{i}_norm"]
 QTY_FEATURES = [c for c in FEATURES if "_qty" in c]
 LABELS = [f"label_{h}s" for h in HORIZONS]
 RETURNS = [f"ret_mid_{h}s" for h in HORIZONS]
-EXTRA = ["past_ret_10s", "was_filled", "split"]
-KEEP_SPLITS = ("train", "val", "test", "holdout")
+EXTRA = ["timestamp_utc", "past_ret_10s", "spread_bps", "rv_60s", "regime_vol", "was_filled", "split"]
+KEEP_SPLITS = ("train", "val", "test", "holdout", "backtest")   # "backtest": alias of "holdout"
 
 
 def list_files(folder: Path) -> dict[str, list[Path]]:
@@ -56,7 +53,7 @@ def list_files(folder: Path) -> dict[str, list[Path]]:
 
 def prepare_raw(df: pd.DataFrame) -> pd.DataFrame:
     x = df[FEATURES].astype("float32")
-    # rolling 10 s z-scores explode when the queue size did not change (std ~ 0); cap them first
+    # cap size z-scores, which are unbounded when a queue is unchanged within the window
     x[QTY_FEATURES] = x[QTY_FEATURES].clip(-CLIP, CLIP)
     return x
 
@@ -85,10 +82,10 @@ def main() -> int:
         first = pd.read_parquet(paths[0])
         missing = [c for c in needed if c not in first.columns]
         if missing:
-            print(f"{symbol}: columns missing {missing[:5]} ... run src/04_labels_edge.py first")
+            print(f"{symbol}: missing columns {missing[:5]}; run src/04_labels_edge.py first")
             return 1
 
-        # pass 1: mean / std of every input over the TRAINING days only
+        # pass 1: standardisation statistics from the training period
         s1 = np.zeros(len(FEATURES)); s2 = np.zeros(len(FEATURES)); n = np.zeros(len(FEATURES))
         for p in paths:
             df = pd.read_parquet(p, columns=FEATURES + ["split"])
@@ -104,7 +101,7 @@ def main() -> int:
         std = np.sqrt(np.maximum(s2 / n - mean ** 2, 1e-24))
         stats_all[symbol] = {"features": FEATURES, "mean": mean.tolist(), "std": std.tolist()}
 
-        # pass 2: standardise every day and stack the days in time order
+        # pass 2: standardise and concatenate in time order
         parts = []
         for p in paths:
             df = pd.read_parquet(p, columns=needed)
@@ -114,15 +111,16 @@ def main() -> int:
             x = np.nan_to_num(np.clip(x, -CLIP, CLIP), nan=0.0).astype("float16")
             part = pd.DataFrame(x, columns=FEATURES, index=df.index)
             for c in LABELS:
-                part[c] = df[c].astype("float32").astype("float16")   # NaN where the future is unknown
-            for c in RETURNS + ["past_ret_10s"]:
+                part[c] = df[c].astype("float32").astype("float16")
+            for c in RETURNS + ["past_ret_10s", "spread_bps", "rv_60s", "regime_vol"]:
                 part[c] = df[c].astype("float32")
             part["was_filled"] = df["was_filled"].astype(bool)
             part["split"] = df["split"].astype("category")
+            part.insert(0, "timestamp_utc", df["timestamp_utc"].values)
             parts.append(part)
         out = pd.concat(parts)
         out["split"] = out["split"].astype("category")
-        out = out.reset_index()
+        out = out.reset_index(drop=True)
         dst = args.out / f"{symbol}.parquet"
         out.to_parquet(dst, compression="zstd", index=False)
         counts = out["split"].value_counts().to_dict()
@@ -130,7 +128,7 @@ def main() -> int:
               + ", ".join(f"{k} {v:,}" for k, v in sorted(counts.items())))
 
     (args.out / "norm_stats.json").write_text(json.dumps(stats_all, indent=1))
-    print(f"\nDone. Upload '{args.out}' as a Kaggle dataset (or copy it to your GPU machine).")
+    print(f"\nPacked data written to {args.out}/")
     return 0
 
 

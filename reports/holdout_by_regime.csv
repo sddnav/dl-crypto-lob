@@ -1,0 +1,13 @@
+model,regime,trades,gross_bps_per_trade
+CNN1,low vol,4638,0.87
+CNN1,high vol,33025,0.67
+DeepLOB,low vol,4720,0.52
+DeepLOB,high vol,25733,0.41
+HLOB,low vol,9349,0.32
+HLOB,high vol,44964,0.24
+TTKAN,low vol,4432,0.44
+TTKAN,high vol,28695,0.46
+logistic regression (snapshot),low vol,15989,0.48
+logistic regression (snapshot),high vol,64835,0.55
+naive: last 10 s,low vol,91,1.07
+naive: last 10 s,high vol,32568,-0.11

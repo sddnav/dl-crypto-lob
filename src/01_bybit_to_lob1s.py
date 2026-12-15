@@ -1,28 +1,19 @@
 """
-01_bybit_to_lob1s.py
+Reconstruct 1-second, 10-level limit order books from Bybit historical order book files.
 
-Converts Bybit historical order-book files (e.g. 2026-10-01_BTCUSDT_ob200.data.zip)
-into 1-second, 10-level limit order book snapshots stored as Parquet.
-
-Output: processed/lob_1s/{SYMBOL}_{YYYYMMDD}_1s.parquet with columns
-    timestamp_utc, timestamp_berlin, symbol,
-    bid_price1..10, ask_price1..10, bid_qty1..10, ask_qty1..10
+Input   Bybit order book dumps (*_ob200.data.zip or *.data), one file per symbol and UTC day.
+Output  processed/lob_1s/{SYMBOL}_{YYYYMMDD}_1s.parquet
+        columns: timestamp_utc, symbol, bid_price1..10, ask_price1..10, bid_qty1..10, ask_qty1..10
 
 Method
-------
-1. Streams each file line by line (zipped or unzipped); the full file is never held in memory.
-2. Rebuilds the book: a "snapshot" message replaces the book, a "delta" message updates
-   individual price levels (quantity 0 removes the level).
-3. Samples the book once per second: the state after the last message in that second.
-4. Drops seconds with a crossed or locked book (best bid >= best ask) and logs them.
-5. Keeps only seconds that belong to the file's UTC date.
+    1. Stream messages line by line; files are never loaded into memory in full.
+    2. Snapshot messages replace the book; delta messages update price levels (size 0 removes a level).
+    3. Sample the book once per second (state after the last message in that second).
+    4. Drop crossed or locked books (best bid >= best ask).
+    5. Restrict output to the file's UTC date.
 
 Usage
------
-    python src/01_bybit_to_lob1s.py raw/ --out processed/lob_1s
-    python src/01_bybit_to_lob1s.py raw/ --out processed/lob_1s --delete-raw   # remove raw files after conversion
-
-Raw data: Bybit "Historical Data" page -> Derivatives -> OrderBook -> USDT perpetual contracts.
+    python src/01_bybit_to_lob1s.py raw/ --out processed/lob_1s [--delete-raw] [--overwrite]
 """
 
 from __future__ import annotations
@@ -52,18 +43,18 @@ PRICE_QTY_COLS = (
 
 
 def parse_filename(path: Path) -> tuple[str, str, int]:
-    """Returns (date 'YYYY-MM-DD', symbol, depth) from a Bybit file name."""
+    """Parse (date, symbol, depth) from a Bybit file name."""
     m = FILENAME_RE.search(path.name)
     if not m:
         raise ValueError(
             f"Unexpected file name: {path.name} "
-            "(expected e.g. 2026-01-05_BTCUSDT_ob200.data.zip or ...ob200.data)"
+            "(expected <YYYY-MM-DD>_<SYMBOL>_ob<depth>.data[.zip])"
         )
     return m.group(1), m.group(2), int(m.group(3))
 
 
 def apply_levels(side: dict[float, float], levels: list) -> None:
-    """Applies [[price, qty], ...] to one side of the book. qty 0 removes the level."""
+    """Apply [[price, size], ...] updates to one side of the book; size 0 removes the level."""
     for price_str, qty_str in levels:
         price = float(price_str)
         qty = float(qty_str)
@@ -74,9 +65,9 @@ def apply_levels(side: dict[float, float], levels: list) -> None:
 
 
 def top_levels(bids: dict[float, float], asks: dict[float, float]) -> list[float]:
-    """Returns the top-10 book as one flat row in PRICE_QTY_COLS order (NaN if missing)."""
-    best_bids = heapq.nlargest(N_LEVELS, bids)   # highest bid prices first
-    best_asks = heapq.nsmallest(N_LEVELS, asks)  # lowest ask prices first
+    """Return the top 10 levels as one row in PRICE_QTY_COLS order (NaN-padded)."""
+    best_bids = heapq.nlargest(N_LEVELS, bids)
+    best_asks = heapq.nsmallest(N_LEVELS, asks)
 
     def pad(values: list[float]) -> list[float]:
         return values + [np.nan] * (N_LEVELS - len(values))
@@ -91,7 +82,7 @@ def top_levels(bids: dict[float, float], asks: dict[float, float]) -> list[float
 
 @contextlib.contextmanager
 def open_raw_lines(path: Path):
-    """Opens a Bybit file for line-by-line reading, zipped (.data.zip) or unzipped (.data)."""
+    """Yield a binary line iterator for a zipped (.data.zip) or plain (.data) file."""
     if path.suffix == ".zip":
         with zipfile.ZipFile(path) as zf:
             inner_names = [n for n in zf.namelist() if not n.endswith("/")]
@@ -104,9 +95,9 @@ def open_raw_lines(path: Path):
             yield fh
 
 
-def convert_file(zip_path: Path) -> tuple[pd.DataFrame, dict]:
-    """Rebuilds the book from one Bybit zip and returns (1-second DataFrame, log dict)."""
-    date_str, symbol, depth = parse_filename(zip_path)
+def convert_file(path: Path) -> tuple[pd.DataFrame, dict]:
+    """Reconstruct one file; return the 1-second book and a conversion log."""
+    date_str, symbol, depth = parse_filename(path)
 
     bids: dict[float, float] = {}
     asks: dict[float, float] = {}
@@ -127,7 +118,7 @@ def convert_file(zip_path: Path) -> tuple[pd.DataFrame, dict]:
     }
 
     def emit(sec: int) -> None:
-        """Stores the current book state as the row for second `sec`."""
+        """Record the current book as the state of second `sec`."""
         if not bids or not asks:
             return
         row = top_levels(bids, asks)
@@ -138,61 +129,57 @@ def convert_file(zip_path: Path) -> tuple[pd.DataFrame, dict]:
         rows.append(row)
         row_seconds.append(sec)
 
-    with open_raw_lines(zip_path) as fh:
-            for raw_line in fh:
-                if not raw_line.strip():
+    with open_raw_lines(path) as fh:
+        for raw_line in fh:
+            if not raw_line.strip():
+                continue
+            try:
+                msg = json.loads(raw_line)
+                msg_type = msg["type"]
+                ts_ms = int(msg["ts"])
+                data = msg["data"]
+            except (json.JSONDecodeError, KeyError, TypeError, ValueError):
+                stats["bad_lines"] += 1
+                continue
+
+            stats["messages"] += 1
+            sec = ts_ms // 1000
+
+            # first message of a new second: the current book closes the previous second
+            if current_sec is not None and sec > current_sec and have_snapshot:
+                emit(current_sec)
+            current_sec = sec if current_sec is None else max(current_sec, sec)
+
+            if msg_type == "snapshot":
+                bids.clear()
+                asks.clear()
+                apply_levels(bids, data.get("b", []))
+                apply_levels(asks, data.get("a", []))
+                have_snapshot = True
+                stats["snapshots"] += 1
+            elif msg_type == "delta":
+                if not have_snapshot:
+                    stats["deltas_before_first_snapshot"] += 1
                     continue
-                try:
-                    msg = json.loads(raw_line)
-                    msg_type = msg["type"]
-                    ts_ms = int(msg["ts"])
-                    data = msg["data"]
-                except (json.JSONDecodeError, KeyError, TypeError, ValueError):
-                    stats["bad_lines"] += 1
-                    continue
+                u = data.get("u")
+                if last_u is not None and u is not None and u != last_u + 1:
+                    stats["update_id_gaps"] += 1
+                apply_levels(bids, data.get("b", []))
+                apply_levels(asks, data.get("a", []))
+            else:
+                stats["bad_lines"] += 1
+                continue
 
-                stats["messages"] += 1
-                sec = ts_ms // 1000
+            last_u = data.get("u", last_u)
 
-                # A new second has started: the book as it stands now is the
-                # last state of the previous second -> store it.
-                if current_sec is not None and sec > current_sec and have_snapshot:
-                    emit(current_sec)
-                current_sec = sec if current_sec is None else max(current_sec, sec)
-
-                if msg_type == "snapshot":
-                    bids.clear()
-                    asks.clear()
-                    apply_levels(bids, data.get("b", []))
-                    apply_levels(asks, data.get("a", []))
-                    have_snapshot = True
-                    stats["snapshots"] += 1
-                elif msg_type == "delta":
-                    if not have_snapshot:
-                        stats["deltas_before_first_snapshot"] += 1
-                        continue
-                    u = data.get("u")
-                    if last_u is not None and u is not None and u != last_u + 1:
-                        stats["update_id_gaps"] += 1
-                    apply_levels(bids, data.get("b", []))
-                    apply_levels(asks, data.get("a", []))
-                else:
-                    stats["bad_lines"] += 1
-                    continue
-
-                last_u = data.get("u", last_u)
-
-    # store the final second of the file
     if current_sec is not None and have_snapshot:
         emit(current_sec)
 
     df = pd.DataFrame(rows, columns=PRICE_QTY_COLS)
     df.insert(0, "timestamp_utc", pd.to_datetime(row_seconds, unit="s", utc=True))
-    df.insert(1, "timestamp_berlin", df["timestamp_utc"].dt.tz_convert("Europe/Berlin"))
-    df.insert(2, "symbol", symbol)
+    df.insert(1, "symbol", symbol)
 
-    # Keep only seconds that belong to this file's UTC date. Bybit files can end with a
-    # message at exactly 00:00:00 of the next day, which belongs to the next day's file.
+    # files may end with a message at 00:00:00 of the following day
     file_day = pd.Timestamp(date_str, tz="UTC")
     in_day = (df["timestamp_utc"] >= file_day) & (df["timestamp_utc"] < file_day + pd.Timedelta(days=1))
     stats["seconds_outside_file_date_dropped"] = int((~in_day).sum())
@@ -200,7 +187,7 @@ def convert_file(zip_path: Path) -> tuple[pd.DataFrame, dict]:
 
     expected_seconds = 86_400
     log = {
-        "file": zip_path.name,
+        "file": path.name,
         "symbol": symbol,
         "date": date_str,
         "source_depth": depth,
@@ -213,7 +200,7 @@ def convert_file(zip_path: Path) -> tuple[pd.DataFrame, dict]:
 
 
 def validate(df: pd.DataFrame) -> list[str]:
-    """Quick sanity checks on the converted day. Returns a list of warnings."""
+    """Consistency checks on a converted day; returns a list of warnings."""
     warnings = []
     if df.empty:
         return ["no rows produced"]
@@ -234,10 +221,10 @@ def validate(df: pd.DataFrame) -> list[str]:
 
 def main() -> int:
     parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
-    parser.add_argument("input", type=Path, help="a Bybit .data.zip / .data file, or a folder of them")
-    parser.add_argument("--out", type=Path, default=Path("processed/lob_1s"), help="output folder")
-    parser.add_argument("--delete-raw", action="store_true", help="delete each raw file after a successful conversion")
-    parser.add_argument("--overwrite", action="store_true", help="re-convert days that already exist")
+    parser.add_argument("input", type=Path, help="Bybit .data.zip/.data file or directory")
+    parser.add_argument("--out", type=Path, default=Path("processed/lob_1s"), help="output directory")
+    parser.add_argument("--delete-raw", action="store_true", help="delete raw files after successful conversion")
+    parser.add_argument("--overwrite", action="store_true", help="overwrite existing output")
     args = parser.parse_args()
 
     if args.input.is_dir():
@@ -251,8 +238,8 @@ def main() -> int:
     args.out.mkdir(parents=True, exist_ok=True)
     logs = []
 
-    for i, zip_path in enumerate(files, 1):
-        date_str, symbol, _ = parse_filename(zip_path)
+    for i, path in enumerate(files, 1):
+        date_str, symbol, _ = parse_filename(path)
         out_path = args.out / f"{symbol}_{date_str.replace('-', '')}_1s.parquet"
 
         if out_path.exists() and not args.overwrite:
@@ -261,10 +248,10 @@ def main() -> int:
 
         t0 = time.time()
         try:
-            df, log = convert_file(zip_path)
-        except Exception as exc:  # keep going with the other days
-            print(f"[{i}/{len(files)}] ERROR {zip_path.name}: {exc}", file=sys.stderr)
-            logs.append({"file": zip_path.name, "error": str(exc)})
+            df, log = convert_file(path)
+        except Exception as exc:
+            print(f"[{i}/{len(files)}] ERROR {path.name}: {exc}", file=sys.stderr)
+            logs.append({"file": path.name, "error": str(exc)})
             continue
 
         warnings = validate(df)
@@ -281,7 +268,7 @@ def main() -> int:
         )
 
         if args.delete_raw and not warnings:
-            zip_path.unlink()
+            path.unlink()
 
     log_path = args.out / "conversion_log.csv"
     new_log = pd.DataFrame(logs)
