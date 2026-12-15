@@ -2,7 +2,7 @@
 raw/
 processed/
 data_packed/
-kaggle_upload/
+kaggle_upload*/
 *.data
 *.data.zip
 
